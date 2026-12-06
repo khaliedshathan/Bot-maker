@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: bot-maker-device-verification
+    runtime: python
+    rootDir: mini_app
+    buildCommand: python -m py_compile app.py
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: DEVICE_FINGERPRINT_SECRET
+        sync: false
+      - key: CENTRAL_API_URL
+        sync: false
+      - key: CENTRAL_DEVICE_BRIDGE_SECRET
+        sync: false
