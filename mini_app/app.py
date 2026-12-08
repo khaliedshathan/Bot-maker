@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """مرحلة 3: Telegram Mini App + تحقق initData + ربط مركزي موقّع."""
 import os, json, time, hmac, hashlib, uuid, urllib.request, urllib.error, sqlite3
-import logging, sys, traceback
+import logging, sys, traceback, re
 from urllib.parse import parse_qsl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,15 +22,7 @@ MAX_BODY = 16384
 TEST_REPORT_SECRET = os.environ.get('RENDER_TEST_REPORT_SECRET', '').strip()
 QUEUE_DB = os.environ.get('DEVICE_QUEUE_DB', '/tmp/device_fingerprint_queue.sqlite3').strip() or '/tmp/device_fingerprint_queue.sqlite3'
 
-HTML = r'''<!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111827"><title>التحقق من الجهاز</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,Arial,sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}main{width:min(100%,440px);background:#1e293b;border:1px solid #334155;border-radius:20px;padding:24px;box-shadow:0 18px 50px #0005}h2{margin:0 0 12px;font-size:23px}p{color:#cbd5e1;line-height:1.8}button{width:100%;border:0;border-radius:12px;padding:15px;background:#d4a72c;color:#111827;font-weight:800;font-size:16px;margin-top:12px}#status{margin-top:16px;padding:12px;border-radius:10px;background:#0f172a;line-height:1.8;white-space:pre-wrap}.small{font-size:12px;color:#94a3b8}</style></head>
-<body><main><h2>التحقق من الجهاز</h2><p>اضغط الزر لإرسال بيانات التحقق التقنية. بعد نجاح التحقق سيعيد Telegram رسالة تأكيد إلى المحادثة؛ اضغط زر إكمال التحقق الموجود فيها ليعالج البوت النتيجة.</p><button id="check">بدء التحقق</button><div id="status">بانتظار بدء التحقق…</div><p class="small">بصمة المتصفح تقريبية وليست معرفاً عتادياً مضموناً للجهاز.</p></main>
-<script>
-const tg=window.Telegram&&window.Telegram.WebApp;if(tg){tg.ready();tg.expand();}
-const box=document.getElementById('status');
-document.getElementById('check').addEventListener('click',async()=>{try{if(!tg||!tg.initData)throw new Error('افتح الصفحة من زر التحقق داخل Telegram.');box.textContent='جارٍ التحقق من هوية Telegram…';const d={init_data:tg.initData,browser:{language:navigator.language||'',platform:navigator.platform||'',screen_width:screen.width||0,screen_height:screen.height||0,color_depth:screen.colorDepth||0,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'',hardware_concurrency:navigator.hardwareConcurrency||0,device_memory:navigator.deviceMemory||0,max_touch_points:navigator.maxTouchPoints||0}};const r=await fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();if(!r.ok||!j.ok)throw new Error(j.error||'تعذر التحقق');if(!j.central_bridge||!j.central_bridge.ok)throw new Error((j.central_bridge&&j.central_bridge.error)||'تم التحقق من Telegram لكن تعذر تسجيل البصمة في المركزي');box.textContent='تم التحقق من هويتك وحفظ بصمة الجهاز.\nجارٍ إعادة النتيجة إلى محادثة البوت…';if(j.telegram_handoff&&j.telegram_handoff.ok){box.textContent='✅ تم التحقق بنجاح. ارجع إلى محادثة البوت واضغط زر «إكمال التحقق» الذي ظهر أسفل رسالة التأكيد.';if(typeof tg.close==='function'){setTimeout(()=>tg.close(),900);}}else{throw new Error((j.telegram_handoff&&j.telegram_handoff.error)||'تعذر إعادة النتيجة إلى محادثة البوت');}}catch(e){box.textContent='لم يكتمل التحقق: '+e.message;}});
-</script></body></html>'''
+HTML = '<!doctype html>\n<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111827"><title>التحقق من الجهاز</title><script src="https://telegram.org/js/telegram-web-app.js"></script>\n<style>*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,Arial,sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}main{width:min(100%,440px);background:#1e293b;border:1px solid #334155;border-radius:20px;padding:24px;box-shadow:0 18px 50px #0005;text-align:center}h2{margin:0 0 12px;font-size:23px;text-align:right}p{color:#cbd5e1;line-height:1.8;text-align:right}#mark{width:72px;height:72px;margin:16px auto;border-radius:50%;display:grid;place-items:center;background:#334155;color:#cbd5e1;font-size:42px;font-weight:900}#mark.ok{background:#14532d;color:#4ade80}#mark.fail{background:#7f1d1d;color:#fecaca}#status{margin-top:16px;padding:14px;border-radius:10px;background:#0f172a;line-height:1.8;white-space:pre-wrap}.small{font-size:12px;color:#94a3b8}#retry{display:none;width:100%;border:0;border-radius:12px;padding:14px;background:#d4a72c;color:#111827;font-weight:800;font-size:16px;margin-top:14px}</style></head>\n<body><main><h2>التحقق من بصمة الجهاز</h2><div id="mark">…</div><div id="status">جارٍ بدء التحقق تلقائياً…</div><button id="retry" type="button">إعادة المحاولة</button><p class="small">تعتمد البصمة على خصائص المتصفح المتاحة، وليست رقماً عتادياً مضموناً للجهاز.</p></main>\n<script>\nconst tg=window.Telegram&&window.Telegram.WebApp;\nif(tg){tg.ready();tg.expand();}\nconst box=document.getElementById(\'status\'),mark=document.getElementById(\'mark\'),retry=document.getElementById(\'retry\');\nlet running=false,done=false;\nfunction state(kind,msg){mark.className=kind;mark.textContent=kind===\'ok\'?\'✓\':kind===\'fail\'?\'!\':\'…\';box.textContent=msg;}\nasync function browserData(){let canvasHash=\'\',webglVendor=\'\',webglRenderer=\'\';try{const canvas=document.createElement(\'canvas\');canvas.width=240;canvas.height=60;const ctx=canvas.getContext(\'2d\');ctx.textBaseline=\'top\';ctx.font=\'16px Arial\';ctx.fillStyle=\'#f60\';ctx.fillRect(8,8,90,28);ctx.fillStyle=\'#069\';ctx.fillText(\'device-check-2026\',12,12);const bytes=new TextEncoder().encode(canvas.toDataURL());const digest=await crypto.subtle.digest(\'SHA-256\',bytes);canvasHash=Array.from(new Uint8Array(digest)).map(x=>x.toString(16).padStart(2,\'0\')).join(\'\');}catch(e){}try{const canvas2=document.createElement(\'canvas\');const gl=canvas2.getContext(\'webgl\')||canvas2.getContext(\'experimental-webgl\');if(gl){const ext=gl.getExtension(\'WEBGL_debug_renderer_info\');if(ext){webglVendor=String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL)||\'\');webglRenderer=String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)||\'\');}}}catch(e){}return {language:navigator.language||\'\',platform:navigator.platform||\'\',screen_width:screen.width||0,screen_height:screen.height||0,color_depth:screen.colorDepth||0,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||\'\',hardware_concurrency:navigator.hardwareConcurrency||0,device_memory:navigator.deviceMemory||0,max_touch_points:navigator.maxTouchPoints||0,canvas_hash:canvasHash,webgl_vendor:webglVendor,webgl_renderer:webglRenderer};}\nasync function verify(){if(running||done)return;running=true;retry.style.display=\'none\';state(\'\', \'جارٍ التحقق تلقائياً من هوية Telegram وحفظ بصمة الجهاز…\');try{if(!tg||!tg.initData)throw new Error(\'لم تصل بيانات Telegram الآمنة. أغلق الصفحة وافتحها من زر التحقق أسفل رسالة البوت.\');let lastError;for(let attempt=1;attempt<=3;attempt++){try{const response=await fetch(\'/api/verify\',{method:\'POST\',headers:{\'Content-Type\':\'application/json\'},cache:\'no-store\',body:JSON.stringify({init_data:tg.initData,browser:await browserData()})});const result=await response.json();if(!response.ok||!result.ok)throw new Error(result.error||\'تعذر إتمام التحقق\');if(!result.queued||!result.event_id)throw new Error(\'لم يؤكد الخادم حفظ نتيجة التحقق\');done=true;state(\'ok\',\'✓ تم التحقق من بصمة الجهاز وإرسال النتيجة للمركزي تلقائياً.\\n\\nارجع إلى محادثة البوت؛ سيكمل فحص الإحالة دون الضغط على زر آخر.\');if(typeof tg.HapticFeedback!==\'undefined\')tg.HapticFeedback.notificationOccurred(\'success\');setTimeout(()=>{if(typeof tg.close===\'function\')tg.close();},1800);return;}catch(error){lastError=error;if(attempt<3)await new Promise(resolve=>setTimeout(resolve,700*attempt));}}throw lastError||new Error(\'تعذر إتمام التحقق\');}catch(error){state(\'fail\',\'لم يكتمل التحقق: \'+(error&&error.message?error.message:\'خطأ غير معروف\'));retry.style.display=\'block\';}finally{running=false;}}\nretry.addEventListener(\'click\',verify);\nif(document.readyState===\'loading\')document.addEventListener(\'DOMContentLoaded\',verify,{once:true});else verify();\n</script></body></html>'
 
 def validate_telegram_init_data(init_data, bot_token, now=None):
     if not bot_token: raise ValueError('توكن البوت غير مضبوط على الخادم')
@@ -53,9 +45,7 @@ def validate_telegram_init_data(init_data, bot_token, now=None):
     current = int(time.time() if now is None else now)
     if auth_date <= 0 or auth_date > current + 60 or current - auth_date > MAX_AUTH_AGE: raise ValueError('بيانات التحقق منتهية الصلاحية؛ أعد فتح الصفحة من Telegram')
     if user_id <= 0: raise ValueError('معرّف حساب Telegram غير صالح')
-    query_id = str(data.get('query_id', '')).strip()
-    if not query_id or len(query_id) > 256: raise ValueError('جلسة Mini App لا تحتوي query_id صالحاً؛ افتحها من الزر أسفل رسالة البوت')
-    return {'user_id': user_id, 'auth_date': auth_date, 'query_id': query_id}
+    return {'user_id': user_id, 'auth_date': auth_date}
 
 def make_fingerprint(browser, user_agent, secret):
     if len(secret) < 32: raise ValueError('DEVICE_FINGERPRINT_SECRET يجب أن يكون 32 حرفاً على الأقل')
@@ -64,7 +54,10 @@ def make_fingerprint(browser, user_agent, secret):
         'platform': str(browser.get('platform', ''))[:80], 'screen_width': int(browser.get('screen_width', 0) or 0),
         'screen_height': int(browser.get('screen_height', 0) or 0), 'color_depth': int(browser.get('color_depth', 0) or 0),
         'timezone': str(browser.get('timezone', ''))[:80], 'hardware_concurrency': int(browser.get('hardware_concurrency', 0) or 0),
-        'device_memory': int(browser.get('device_memory', 0) or 0), 'max_touch_points': int(browser.get('max_touch_points', 0) or 0)
+        'device_memory': int(browser.get('device_memory', 0) or 0), 'max_touch_points': int(browser.get('max_touch_points', 0) or 0),
+        'canvas_hash': str(browser.get('canvas_hash', ''))[:128],
+        'webgl_vendor': str(browser.get('webgl_vendor', ''))[:120],
+        'webgl_renderer': str(browser.get('webgl_renderer', ''))[:200]
     }
     raw = json.dumps(fields, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
@@ -115,39 +108,6 @@ def claim_fingerprint_for_central(user_id, event_id):
 
 
 
-def answer_telegram_web_app_query(query_id, event_id):
-    """يعيد رسالة Inline إلى محادثة البوت مع callback خاص بحدث التحقق."""
-    if not BOT_TOKEN:
-        raise ValueError('توكن Telegram غير مضبوط على Render')
-    callback_data = 'devicefp_' + str(event_id)
-    payload = {
-        'web_app_query_id': str(query_id),
-        'result': {
-            'type': 'article',
-            'id': str(event_id),
-            'title': 'تم التحقق من الجهاز',
-            'input_message_content': {'message_text': '✅ تم التحقق من الجهاز بنجاح. اضغط الزر أدناه لإكمال فحص الإحالة.'},
-            'reply_markup': {'inline_keyboard': [[{'text': 'إكمال التحقق', 'callback_data': callback_data}]]}
-        }
-    }
-    raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-    req = urllib.request.Request(
-        'https://api.telegram.org/bot' + BOT_TOKEN + '/answerWebAppQuery',
-        data=raw, method='POST', headers={'Content-Type': 'application/json'}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            result = json.loads(response.read(12000).decode('utf-8'))
-    except urllib.error.HTTPError as exc:
-        try: detail = json.loads(exc.read(4000).decode('utf-8')).get('description', '')
-        except Exception: detail = ''
-        raise ValueError(detail or f'فشل Telegram HTTP {exc.code}') from exc
-    except urllib.error.URLError as exc:
-        raise ValueError('تعذر الاتصال بواجهة Telegram لإعادة نتيجة التحقق') from exc
-    if not result.get('ok'):
-        raise ValueError(str(result.get('description') or 'رفض Telegram إعادة نتيجة التحقق'))
-    return {'ok': True}
-
 def verify_bridge_request(raw, headers):
     if len(CENTRAL_BRIDGE_SECRET) < 32:
         raise ValueError('جسر المركزي غير مفعّل على Render')
@@ -181,6 +141,32 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_POST(self):
         logger.info('HTTP POST %s', self.path)
+        if self.path == '/internal/device-fingerprint/pending':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > 4096:
+                    raise ValueError('حجم طلب قائمة التحقق غير صالح')
+                raw = self.rfile.read(size)
+                verify_bridge_request(raw, self.headers)
+                data = json.loads(raw.decode('utf-8'))
+                limit = max(1, min(int(data.get('limit', 50)), 50))
+                init_device_queue()
+                with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+                    conn.row_factory = sqlite3.Row
+                    now = int(time.time())
+                    conn.execute('DELETE FROM pending_device_fingerprints WHERE created_at < ?', (now - 1800,))
+                    rows = conn.execute(
+                        'SELECT event_id, telegram_user_id FROM pending_device_fingerprints '
+                        'WHERE claimed_at IS NULL ORDER BY created_at LIMIT ?', (limit,)
+                    ).fetchall()
+                return self.send_json(200, {'ok': True, 'events': [dict(row) for row in rows]})
+            except PermissionError as e:
+                return self.send_json(401, {'ok': False, 'error': str(e)})
+            except ValueError as e:
+                return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر جلب أحداث التحقق المعلقة')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر جلب أحداث التحقق'})
         if self.path == '/internal/device-fingerprint/claim':
             try:
                 size = int(self.headers.get('Content-Length', '0'))
@@ -242,10 +228,9 @@ class Handler(BaseHTTPRequestHandler):
             browser = body.get('browser') or {}
             if not isinstance(browser, dict): raise ValueError('بيانات المتصفح غير صالحة')
             fp = make_fingerprint(browser, self.headers.get('User-Agent', ''), FINGERPRINT_SECRET)
-            central_result = queue_fingerprint_for_central(verified['user_id'], fp)
-            handoff = answer_telegram_web_app_query(verified['query_id'], central_result['event_id'])
-            # لا نرسل IP للمركزي ولا نستخدمه كمعرف جهاز أو سبب رفض.
-            self.send_json(200, {'ok': True, 'telegram_user_id': verified['user_id'], 'central_bridge': central_result, 'telegram_handoff': handoff})
+            queued = queue_fingerprint_for_central(verified['user_id'], fp)
+            # يتولى عامل المركزي سحب النتيجة ومعالجتها تلقائياً؛ لا توجد ضغطة تأكيد ثانية.
+            self.send_json(200, {'ok': True, 'telegram_user_id': verified['user_id'], 'queued': True, 'event_id': queued['event_id']})
         except ValueError as e:
             logger.warning('رفض طلب التحقق: %s', e)
             self.send_json(400, {'ok': False, 'error': str(e)})
