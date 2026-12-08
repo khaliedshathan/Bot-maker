@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """مرحلة 3: Telegram Mini App + تحقق initData + ربط مركزي موقّع."""
-import os, json, time, hmac, hashlib, uuid, urllib.request, urllib.error
+import os, json, time, hmac, hashlib, uuid, urllib.request, urllib.error, sqlite3
 import logging, sys, traceback
 from urllib.parse import parse_qsl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,11 +16,11 @@ logger = logging.getLogger('device-verification')
 
 BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
 FINGERPRINT_SECRET = os.environ.get('DEVICE_FINGERPRINT_SECRET', '').strip()
-CENTRAL_API_URL = os.environ.get('CENTRAL_API_URL', '').strip().rstrip('/')
 CENTRAL_BRIDGE_SECRET = os.environ.get('CENTRAL_DEVICE_BRIDGE_SECRET', '').strip()
 MAX_AUTH_AGE = int(os.environ.get('MAX_AUTH_AGE_SECONDS', '86400'))
 MAX_BODY = 16384
 TEST_REPORT_SECRET = os.environ.get('RENDER_TEST_REPORT_SECRET', '').strip()
+QUEUE_DB = os.environ.get('DEVICE_QUEUE_DB', '/tmp/device_fingerprint_queue.sqlite3').strip() or '/tmp/device_fingerprint_queue.sqlite3'
 
 HTML = r'''<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111827"><title>التحقق من الجهاز</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -29,7 +29,7 @@ HTML = r'''<!doctype html>
 <script>
 const tg=window.Telegram&&window.Telegram.WebApp;if(tg){tg.ready();tg.expand();}
 const box=document.getElementById('status');
-document.getElementById('check').addEventListener('click',async()=>{try{if(!tg||!tg.initData)throw new Error('افتح الصفحة من زر التحقق داخل Telegram.');box.textContent='جارٍ التحقق من هوية Telegram…';const d={init_data:tg.initData,browser:{language:navigator.language||'',platform:navigator.platform||'',screen_width:screen.width||0,screen_height:screen.height||0,color_depth:screen.colorDepth||0,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'',hardware_concurrency:navigator.hardwareConcurrency||0,device_memory:navigator.deviceMemory||0,max_touch_points:navigator.maxTouchPoints||0}};const r=await fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();if(!r.ok||!j.ok)throw new Error(j.error||'تعذر التحقق');if(!j.central_bridge||!j.central_bridge.ok)throw new Error((j.central_bridge&&j.central_bridge.error)||'تم التحقق من Telegram لكن تعذر تسجيل البصمة في المركزي');const dc=j.central_bridge.device_check||{};box.textContent='تم التحقق وتسجيل البصمة في المركزي.\n'+(dc.duplicate_device?'تنبيه: ظهرت بصمة مستخدمة من حساب آخر.':'لم تظهر بصمة سابقة لحساب آخر.')+'\nجارٍ إرسال النتيجة إلى البوت…';if(typeof tg.sendData==='function'){tg.sendData(JSON.stringify({type:'device_fingerprint_verified'}));}else{box.textContent+='\nتعذر إرسال النتيجة تلقائياً؛ ارجع إلى البوت وأعد المحاولة.';}}catch(e){box.textContent='لم يكتمل التحقق: '+e.message;}});
+document.getElementById('check').addEventListener('click',async()=>{try{if(!tg||!tg.initData)throw new Error('افتح الصفحة من زر التحقق داخل Telegram.');box.textContent='جارٍ التحقق من هوية Telegram…';const d={init_data:tg.initData,browser:{language:navigator.language||'',platform:navigator.platform||'',screen_width:screen.width||0,screen_height:screen.height||0,color_depth:screen.colorDepth||0,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'',hardware_concurrency:navigator.hardwareConcurrency||0,device_memory:navigator.deviceMemory||0,max_touch_points:navigator.maxTouchPoints||0}};const r=await fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();if(!r.ok||!j.ok)throw new Error(j.error||'تعذر التحقق');if(!j.central_bridge||!j.central_bridge.ok)throw new Error((j.central_bridge&&j.central_bridge.error)||'تم التحقق من Telegram لكن تعذر تسجيل البصمة في المركزي');const dc=j.central_bridge.device_check||{};box.textContent='تم التحقق من هوية Telegram وحفظ نتيجة الفحص مؤقتاً.\nجارٍ تسليم النتيجة إلى البوت عبر اتصال آمن…';if(typeof tg.sendData==='function'){tg.sendData(JSON.stringify({type:'device_fingerprint_verified'}));}else{box.textContent+='\nتعذر إرسال النتيجة تلقائياً؛ ارجع إلى البوت وأعد المحاولة.';}}catch(e){box.textContent='لم يكتمل التحقق: '+e.message;}});
 </script></body></html>'''
 
 def validate_telegram_init_data(init_data, bot_token, now=None):
@@ -67,41 +67,62 @@ def make_fingerprint(browser, user_agent, secret):
     raw = json.dumps(fields, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
 
-def send_fingerprint_to_central(user_id, fingerprint_hash):
-    if not CENTRAL_API_URL:
-        raise ValueError('CENTRAL_API_URL غير مضبوط على الخادم')
+def init_device_queue():
+    """قائمة انتظار مؤقتة لنتائج التحقق حتى يسحبها المركزي باتصال HTTPS صادر منه."""
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pending_device_fingerprints (
+            event_id TEXT PRIMARY KEY,
+            telegram_user_id TEXT NOT NULL,
+            fingerprint_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            claimed_at INTEGER
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_device_user ON pending_device_fingerprints(telegram_user_id, claimed_at, created_at)")
+
+
+def queue_fingerprint_for_central(user_id, fingerprint_hash):
     if len(CENTRAL_BRIDGE_SECRET) < 32:
         raise ValueError('CENTRAL_DEVICE_BRIDGE_SECRET يجب أن يكون 32 حرفاً على الأقل')
-    payload = {
-        'telegram_user_id': int(user_id),
-        'fingerprint_hash': str(fingerprint_hash),
-        'event_id': uuid.uuid4().hex,
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-    timestamp = str(int(time.time()))
-    signature = hmac.new(
-        CENTRAL_BRIDGE_SECRET.encode('utf-8'), timestamp.encode('ascii') + b'\n' + raw, hashlib.sha256
-    ).hexdigest()
-    req = urllib.request.Request(
-        CENTRAL_API_URL + '/internal/device-fingerprint', data=raw, method='POST',
-        headers={
-            'Content-Type': 'application/json',
-            'X-Promax-Timestamp': timestamp,
-            'X-Promax-Signature': signature,
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as response:
-            result = json.loads(response.read(16000).decode('utf-8'))
-            if response.status != 200 or not result.get('ok'):
-                raise ValueError(result.get('error', 'رفض المركزي تسجيل البصمة'))
-            return result
-    except urllib.error.HTTPError as exc:
-        try: detail = json.loads(exc.read(4000).decode('utf-8')).get('error', '')
-        except Exception: detail = ''
-        raise ValueError(detail or f'المركزي أعاد HTTP {exc.code}')
-    except urllib.error.URLError:
-        raise ValueError('تعذر الاتصال بالمركزي؛ تحقق من رابط API والاستضافة')
+    event_id = uuid.uuid4().hex
+    now = int(time.time())
+    init_device_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute("INSERT INTO pending_device_fingerprints(event_id,telegram_user_id,fingerprint_hash,created_at,claimed_at) VALUES(?,?,?,?,NULL)",
+                     (event_id, str(int(user_id)), str(fingerprint_hash), now))
+    return {"ok": True, "queued": True, "event_id": event_id}
+
+
+def claim_fingerprint_for_central(user_id):
+    """يسلّم أحدث نتيجة غير مستهلكة للحساب مرة واحدة، مع انتهاء صلاحية الطلبات القديمة."""
+    uid = str(int(user_id))
+    now = int(time.time())
+    init_device_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM pending_device_fingerprints WHERE created_at < ?", (now - 1800,))
+        row = conn.execute(
+            "SELECT event_id,telegram_user_id,fingerprint_hash,created_at FROM pending_device_fingerprints "
+            "WHERE telegram_user_id=? AND claimed_at IS NULL ORDER BY created_at DESC LIMIT 1", (uid,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE pending_device_fingerprints SET claimed_at=? WHERE telegram_user_id=? AND claimed_at IS NULL", (now, uid))
+        return dict(row)
+
+
+def verify_bridge_request(raw, headers):
+    if len(CENTRAL_BRIDGE_SECRET) < 32:
+        raise ValueError('جسر المركزي غير مفعّل على Render')
+    timestamp = headers.get('X-Promax-Timestamp', '')
+    supplied = headers.get('X-Promax-Signature', '')
+    if not timestamp.isdigit() or abs(int(time.time()) - int(timestamp)) > 300:
+        raise PermissionError('توقيت الطلب غير صالح')
+    expected = hmac.new(CENTRAL_BRIDGE_SECRET.encode('utf-8'), timestamp.encode('ascii') + b'\n' + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, supplied):
+        raise PermissionError('توقيع الطلب غير صحيح')
+
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, obj):
@@ -124,6 +145,28 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_POST(self):
         logger.info('HTTP POST %s', self.path)
+        if self.path == '/internal/device-fingerprint/claim':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > 4096:
+                    raise ValueError('حجم طلب استلام البصمة غير صالح')
+                raw = self.rfile.read(size)
+                verify_bridge_request(raw, self.headers)
+                data = json.loads(raw.decode('utf-8'))
+                uid = int(data.get('telegram_user_id', 0))
+                if uid <= 0:
+                    raise ValueError('معرف حساب Telegram غير صالح')
+                record = claim_fingerprint_for_central(uid)
+                if record is None:
+                    return self.send_json(404, {'ok': False, 'error': 'لا توجد نتيجة تحقق معلقة لهذا الحساب'})
+                return self.send_json(200, {'ok': True, 'record': record})
+            except PermissionError as e:
+                return self.send_json(401, {'ok': False, 'error': str(e)})
+            except ValueError as e:
+                return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر تسليم نتيجة بصمة الجهاز إلى المركزي')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر تسليم نتيجة التحقق'})
         if self.path == '/internal/test-report':
             try:
                 if len(TEST_REPORT_SECRET) < 32:
@@ -162,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
             browser = body.get('browser') or {}
             if not isinstance(browser, dict): raise ValueError('بيانات المتصفح غير صالحة')
             fp = make_fingerprint(browser, self.headers.get('User-Agent', ''), FINGERPRINT_SECRET)
-            central_result = send_fingerprint_to_central(verified['user_id'], fp)
+            central_result = queue_fingerprint_for_central(verified['user_id'], fp)
             # لا نرسل IP للمركزي ولا نستخدمه كمعرف جهاز أو سبب رفض.
             self.send_json(200, {'ok': True, 'telegram_user_id': verified['user_id'], 'central_bridge': central_result})
         except ValueError as e:
@@ -179,7 +222,7 @@ def main():
     logger.info('فحص الإعدادات: TELEGRAM_BOT_TOKEN=%s', 'موجود' if BOT_TOKEN else 'مفقود')
     logger.info('فحص الإعدادات: DEVICE_FINGERPRINT_SECRET=%s', 'موجود' if FINGERPRINT_SECRET else 'مفقود')
     logger.info('فحص الإعدادات: طول DEVICE_FINGERPRINT_SECRET مناسب=%s', len(FINGERPRINT_SECRET) >= 32)
-    logger.info('فحص الإعدادات: CENTRAL_API_URL=%s', 'موجود' if CENTRAL_API_URL else 'غير مضبوط (لا يؤثر على بدء الخادم)')
+    logger.info('فحص الإعدادات: قائمة انتظار نتائج التحقق=%s', QUEUE_DB)
     logger.info('فحص الإعدادات: CENTRAL_DEVICE_BRIDGE_SECRET=%s', 'موجود' if CENTRAL_BRIDGE_SECRET else 'غير مضبوط (يلزم عند التحقق المركزي)')
 
     if not BOT_TOKEN:
@@ -195,6 +238,8 @@ def main():
     if not 1 <= port <= 65535:
         raise RuntimeError('قيمة PORT خارج النطاق المسموح')
 
+    init_device_queue()
+    logger.info('تم تجهيز قائمة انتظار نتائج التحقق')
     logger.info('محاولة فتح خادم الويب على 0.0.0.0:%s', port)
     server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     logger.info('نجح فتح خادم الويب؛ العنوان=%s والمنفذ=%s', server.server_address[0], server.server_address[1])
