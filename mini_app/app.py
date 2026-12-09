@@ -3,7 +3,7 @@
 """مرحلة 3: Telegram Mini App + تحقق initData + ربط مركزي موقّع."""
 import os, json, time, hmac, hashlib, uuid, urllib.request, urllib.error, sqlite3
 import logging, sys, traceback
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 logging.basicConfig(
@@ -21,6 +21,8 @@ MAX_AUTH_AGE = int(os.environ.get('MAX_AUTH_AGE_SECONDS', '86400'))
 MAX_BODY = 16384
 TEST_REPORT_SECRET = os.environ.get('RENDER_TEST_REPORT_SECRET', '').strip()
 QUEUE_DB = os.environ.get('DEVICE_QUEUE_DB', '/tmp/device_fingerprint_queue.sqlite3').strip() or '/tmp/device_fingerprint_queue.sqlite3'
+API_QUEUE_DB = os.environ.get('PROMAX_API_QUEUE_DB', '/tmp/promax_api_queue.sqlite3').strip() or '/tmp/promax_api_queue.sqlite3'
+API_REQUEST_WAIT = max(5, min(55, int(os.environ.get('PROMAX_API_REQUEST_WAIT_SECONDS', '45'))))
 
 HTML = r'''<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#111827"><title>التحقق من الجهاز</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -162,6 +164,91 @@ def claim_next_fingerprint_for_central():
         )
         return dict(row)
 
+
+def init_api_queue():
+    with sqlite3.connect(API_QUEUE_DB, timeout=30) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS promax_api_requests (
+            request_id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL, claimed_at REAL, status TEXT NOT NULL DEFAULT 'pending',
+            response_json TEXT, response_status INTEGER)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_promax_api_pending ON promax_api_requests(status, created_at)")
+
+
+def enqueue_api_request(payload, idempotency_key=''):
+    init_api_queue()
+    now=time.time(); rid=uuid.uuid4().hex
+    idem=str(idempotency_key or '').strip()[:200] or None
+    with sqlite3.connect(API_QUEUE_DB, timeout=30) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if idem:
+            row=conn.execute('SELECT request_id FROM promax_api_requests WHERE idempotency_key=?',(idem,)).fetchone()
+            if row: return row[0]
+        conn.execute('INSERT INTO promax_api_requests(request_id,idempotency_key,payload_json,created_at,status) VALUES(?,?,?,?,?)',
+                     (rid,idem,json.dumps(payload,ensure_ascii=False),now,'pending'))
+    return rid
+
+
+def claim_api_request():
+    init_api_queue(); now=time.time()
+    with sqlite3.connect(API_QUEUE_DB, timeout=30) as conn:
+        conn.row_factory=sqlite3.Row; conn.execute('BEGIN IMMEDIATE')
+        row=conn.execute("SELECT * FROM promax_api_requests WHERE status='pending' OR (status='processing' AND claimed_at<?) ORDER BY created_at LIMIT 1",(now-150,)).fetchone()
+        if not row: return None
+        conn.execute("UPDATE promax_api_requests SET status='processing',claimed_at=? WHERE request_id=?",(now,row['request_id']))
+        return {'request_id':row['request_id'],'payload':json.loads(row['payload_json'])}
+
+
+def complete_api_request(data):
+    rid=str(data.get('request_id') or '')
+    if not rid: raise ValueError('request_id is required')
+    response=data.get('response')
+    if not isinstance(response,(dict,list)): raise ValueError('response must be a JSON object or array')
+    status=int(data.get('http_status',200))
+    if status<100 or status>599: raise ValueError('invalid HTTP status')
+    with sqlite3.connect(API_QUEUE_DB, timeout=30) as conn:
+        cur=conn.execute("UPDATE promax_api_requests SET status='done',response_json=?,response_status=? WHERE request_id=?",
+                         (json.dumps(response,ensure_ascii=False),status,rid))
+        return cur.rowcount>0
+
+
+def wait_api_response(request_id):
+    deadline=time.time()+API_REQUEST_WAIT
+    while time.time()<deadline:
+        with sqlite3.connect(API_QUEUE_DB, timeout=10) as conn:
+            row=conn.execute('SELECT status,response_json,response_status FROM promax_api_requests WHERE request_id=?',(request_id,)).fetchone()
+        if row and row[0]=='done':
+            try: return int(row[2] or 200), json.loads(row[1] or '{}')
+            except Exception: return 502, {'error':'Invalid response from API processor'}
+        time.sleep(0.25)
+    return 504, {'error':'API processing timed out; retry with the same Idempotency-Key'}
+
+
+def parse_public_api_params(handler):
+    parsed=urlparse(handler.path)
+    values={k:v[-1] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
+    if handler.command=='POST':
+        length=int(handler.headers.get('Content-Length','0'))
+        if length<=0 or length>MAX_BODY: raise ValueError('Invalid request size')
+        raw=handler.rfile.read(length)
+        ctype=handler.headers.get('Content-Type','').lower()
+        if 'application/json' in ctype:
+            body=json.loads(raw.decode('utf-8'))
+            if not isinstance(body,dict): raise ValueError('JSON body must be an object')
+            values.update(body)
+        else:
+            from urllib.parse import parse_qs as _parse_qs
+            form=_parse_qs(raw.decode('utf-8'),keep_blank_values=True)
+            values.update({k:v[-1] for k,v in form.items()})
+    if handler.headers.get('X-API-Key') and not values.get('key'):
+        values['key']=handler.headers.get('X-API-Key')
+    return parsed.path,values
+
+
+def signed_internal_post(handler, path, raw):
+    verify_bridge_request(raw,handler.headers)
+    return json.loads(raw.decode('utf-8'))
+
+
 def verify_bridge_request(raw, headers):
     if len(CENTRAL_BRIDGE_SECRET) < 32:
         raise ValueError('جسر المركزي غير مفعّل على Render')
@@ -183,7 +270,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         logger.info('HTTP GET %s', self.path)
         if self.path == '/healthz':
-            return self.send_json(200, {'ok': True, 'service': 'device-verification'})
+            return self.send_json(200, {'ok': True, 'service': 'device-verification-api-gateway'})
+        if urlparse(self.path).path in ('/api/v1','/api/v1/','/api/v2','/api/v2/'):
+            return self.handle_public_api()
         if self.path not in ('/', '/index.html'):
             return self.send_json(404, {'ok': False, 'error': 'Not found'})
         body = HTML.encode()
@@ -193,8 +282,57 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(body)
+    def send_api_response(self,status,obj):
+        body=json.dumps(obj,ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type','application/json; charset=utf-8')
+        self.send_header('Content-Length',str(len(body)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Access-Control-Allow-Origin','*')
+        self.send_header('Access-Control-Allow-Headers','Content-Type, X-API-Key, Authorization, Idempotency-Key')
+        self.send_header('Access-Control-Allow-Methods','GET, POST, OPTIONS')
+        self.end_headers(); self.wfile.write(body)
+
+    def handle_public_api(self):
+        try:
+            path,params=parse_public_api_params(self)
+            if path in ('/api/v1','/api/v1/','/api/v2','/api/v2/'):
+                idem=self.headers.get('Idempotency-Key','')
+                rid=enqueue_api_request({'path':path,'params':params,'method':self.command},idem)
+                status,result=wait_api_response(rid)
+                return self.send_api_response(status,result)
+            return self.send_api_response(404,{'error':'Not found'})
+        except ValueError as exc:
+            return self.send_api_response(400,{'error':str(exc)})
+        except Exception:
+            logger.exception('Public API gateway error')
+            return self.send_api_response(500,{'error':'API gateway internal error'})
+
+    def do_OPTIONS(self):
+        return self.send_api_response(200,{'ok':True})
+
     def do_POST(self):
         logger.info('HTTP POST %s', self.path)
+        if self.path in ('/internal/api/claim-next','/internal/api/complete'):
+            try:
+                size=int(self.headers.get('Content-Length','0'))
+                if size<=0 or size>65536: raise ValueError('Invalid internal API request size')
+                raw=self.rfile.read(size)
+                data=signed_internal_post(self,self.path,raw)
+                if self.path=='/internal/api/claim-next':
+                    if data: raise ValueError('Claim request must be empty')
+                    record=claim_api_request()
+                    return self.send_json(200,{'ok':True,'record':record})
+                if not isinstance(data,dict): raise ValueError('Invalid completion payload')
+                found=complete_api_request(data)
+                return self.send_json(200,{'ok':found})
+            except PermissionError as e:
+                return self.send_json(401,{'ok':False,'error':str(e)})
+            except ValueError as e:
+                return self.send_json(400,{'ok':False,'error':str(e)})
+            except Exception:
+                logger.exception('Internal API bridge error')
+                return self.send_json(500,{'ok':False,'error':'Internal API bridge error'})
         if self.path == '/internal/device-fingerprint/claim-next':
             try:
                 size = int(self.headers.get('Content-Length', '0'))
@@ -267,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logger.exception('تعذر معالجة تقرير اختبار الاتصال')
                 return self.send_json(500, {'ok': False, 'error': 'تعذر معالجة تقرير الاختبار'})
+        if urlparse(self.path).path in ('/api/v1','/api/v1/','/api/v2','/api/v2/'):
+            return self.handle_public_api()
         if self.path != '/api/verify': return self.send_json(404, {'ok': False, 'error': 'Not found'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
@@ -310,7 +450,8 @@ def main():
         raise RuntimeError('قيمة PORT خارج النطاق المسموح')
 
     init_device_queue()
-    logger.info('تم تجهيز قائمة انتظار نتائج التحقق')
+    init_api_queue()
+    logger.info('تم تجهيز قائمة انتظار نتائج التحقق وطلبات API المنفصلة')
     logger.info('محاولة فتح خادم الويب على 0.0.0.0:%s', port)
     server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     logger.info('نجح فتح خادم الويب؛ العنوان=%s والمنفذ=%s', server.server_address[0], server.server_address[1])
