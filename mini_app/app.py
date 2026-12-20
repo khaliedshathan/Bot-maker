@@ -48,10 +48,27 @@ async function runVerification(){
   }};
   const r=await fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d),cache:'no-store'});
   const j=await r.json();
-  if(!r.ok||!j.ok)throw new Error(j.error||'تعذر التحقق');
-  box.innerHTML='<span class="ok">✓ تم التحقق من بصمة الجهاز بنجاح.</span><br>تم إرسال النتيجة إلى النظام المركزي، وسيكمل البوت فحص الإحالة تلقائياً.';
-  btn.textContent='✓ تم التحقق بنجاح';btn.disabled=true;
-  if(tg&&typeof tg.close==='function'){setTimeout(()=>tg.close(),1800);}
+  if(!r.ok||!j.ok)throw new Error(j.error||'تعذر إرسال نتيجة التحقق');
+  const eventId=j.central_bridge&&j.central_bridge.event_id;
+  if(!eventId)throw new Error('لم يُنشأ رقم عملية التحقق');
+  box.textContent='تم إرسال البصمة. ننتظر الآن تأكيد حفظها واعتمادها من البوت المركزي…';
+  btn.textContent='بانتظار تأكيد المركزي…';btn.disabled=true;
+  const startedAt=Date.now();
+  while(Date.now()-startedAt<300000){
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   const sr=await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init_data:tg.initData,event_id:eventId}),cache:'no-store'});
+   const sj=await sr.json();
+   if(!sr.ok||!sj.ok)throw new Error(sj.error||'تعذر التأكد من اعتماد المركزي');
+   if(sj.status==='completed'){
+    if(sj.result==='duplicate')box.innerHTML='<span class="ok">✓ وصل تأكيد المركزي واكتمل فحص الجهاز.</span><br>لكن البصمة مرتبطة بحساب آخر، لذلك لن تُحتسب الإحالة. يمكنك استخدام البوت بصورة طبيعية.';
+    else box.innerHTML='<span class="ok">✓ تم التحقق واعتماد البصمة من البوت المركزي بنجاح.</span><br>يمكنك العودة إلى المحادثة وإكمال استخدام البوت.';
+    btn.textContent='✓ اعتمد المركزي التحقق';
+    if(tg&&typeof tg.close==='function'){setTimeout(()=>tg.close(),2500);}
+    return;
+   }
+   box.textContent='وصلت البصمة إلى Render، لكن المركزي لم يؤكد حفظها بعد. ننتظر التأكيد…';
+  }
+  throw new Error('وصلت البصمة، لكن لم يصل تأكيد المركزي خلال خمس دقائق. لم نعتبر التحقق مكتملاً. اترك الصفحة مفتوحة وحاول مرة أخرى بعد قليل.');
  }catch(e){
   box.textContent='تعذر إكمال التحقق: '+e.message;
   btn.textContent='إعادة المحاولة';btn.disabled=false;started=false;
@@ -105,8 +122,15 @@ def init_device_queue():
             telegram_user_id TEXT NOT NULL,
             fingerprint_hash TEXT NOT NULL,
             created_at INTEGER NOT NULL,
-            claimed_at INTEGER
+            claimed_at INTEGER,
+            central_processed_at INTEGER,
+            central_result TEXT
         )""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_device_fingerprints)").fetchall()}
+        if "central_processed_at" not in columns:
+            conn.execute("ALTER TABLE pending_device_fingerprints ADD COLUMN central_processed_at INTEGER")
+        if "central_result" not in columns:
+            conn.execute("ALTER TABLE pending_device_fingerprints ADD COLUMN central_result TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_device_user ON pending_device_fingerprints(telegram_user_id, claimed_at, created_at)")
 
 
@@ -133,7 +157,7 @@ def claim_fingerprint_for_central(user_id):
         conn.execute("DELETE FROM pending_device_fingerprints WHERE created_at < ?", (now - 1800,))
         row = conn.execute(
             "SELECT event_id,telegram_user_id,fingerprint_hash,created_at FROM pending_device_fingerprints "
-            "WHERE telegram_user_id=? AND claimed_at IS NULL ORDER BY created_at DESC LIMIT 1", (uid,)
+            "WHERE telegram_user_id=? AND claimed_at IS NULL AND central_processed_at IS NULL ORDER BY created_at DESC LIMIT 1", (uid,)
         ).fetchone()
         if row is None:
             return None
@@ -152,7 +176,7 @@ def claim_next_fingerprint_for_central():
         conn.execute("DELETE FROM pending_device_fingerprints WHERE created_at < ?", (now - 86400,))
         row = conn.execute(
             "SELECT event_id,telegram_user_id,fingerprint_hash,created_at FROM pending_device_fingerprints "
-            "WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY created_at ASC LIMIT 1",
+            "WHERE central_processed_at IS NULL AND (claimed_at IS NULL OR claimed_at < ?) ORDER BY created_at ASC LIMIT 1",
             (now - 120,),
         ).fetchone()
         if row is None:
@@ -162,6 +186,29 @@ def claim_next_fingerprint_for_central():
             (now, row["event_id"]),
         )
         return dict(row)
+
+def acknowledge_central_fingerprint(event_id, user_id, result):
+    """لا تعتمد النتيجة للواجهة إلا بعد تأكيد المركزي حفظها."""
+    eid = str(event_id or "").strip()
+    uid = str(int(user_id))
+    outcome = str(result or "").strip()
+    if not eid or len(eid) > 128 or outcome not in ("unique", "duplicate"):
+        raise ValueError("بيانات تأكيد المركزي غير صالحة")
+    init_device_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE pending_device_fingerprints SET central_processed_at=?, central_result=? WHERE event_id=? AND telegram_user_id=?",
+            (int(time.time()), outcome, eid, uid),
+        )
+        if cur.rowcount != 1:
+            row = conn.execute("SELECT central_result FROM pending_device_fingerprints WHERE event_id=? AND telegram_user_id=?", (eid, uid)).fetchone()
+            if not row:
+                raise ValueError("حدث التحقق غير موجود")
+            if row[0] != outcome:
+                raise ValueError("نتيجة تأكيد المركزي لا تطابق النتيجة المسجلة")
+    return {"ok": True, "processed": True, "result": outcome}
+
 
 def verify_bridge_request(raw, headers):
     if len(CENTRAL_BRIDGE_SECRET) < 32:
@@ -281,6 +328,39 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logger.exception('تعذر معالجة تقرير اختبار الاتصال')
                 return self.send_json(500, {'ok': False, 'error': 'تعذر معالجة تقرير الاختبار'})
+        if self.path == '/internal/device-fingerprint/ack':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > 4096: raise ValueError('حجم طلب تأكيد المركزي غير صالح')
+                raw = self.rfile.read(size)
+                verify_bridge_request(raw, self.headers)
+                data = json.loads(raw.decode('utf-8'))
+                if not isinstance(data, dict): raise ValueError('بيانات تأكيد المركزي غير صالحة')
+                result = acknowledge_central_fingerprint(data.get('event_id'), data.get('telegram_user_id'), data.get('result'))
+                return self.send_json(200, result)
+            except PermissionError as e: return self.send_json(401, {'ok': False, 'error': str(e)})
+            except ValueError as e: return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر حفظ تأكيد المركزي لنتيجة بصمة الجهاز')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر حفظ تأكيد المركزي'})
+        if self.path == '/api/status':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > MAX_BODY: raise ValueError('حجم طلب حالة التحقق غير صالح')
+                data = json.loads(self.rfile.read(size).decode('utf-8'))
+                verified = validate_telegram_init_data(data.get('init_data', ''), BOT_TOKEN)
+                event_id = str(data.get('event_id') or '').strip()
+                if not event_id or len(event_id) > 128: raise ValueError('معرف عملية التحقق غير صالح')
+                init_device_queue()
+                with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+                    row = conn.execute("SELECT central_processed_at, central_result FROM pending_device_fingerprints WHERE event_id=? AND telegram_user_id=?", (event_id, str(verified['user_id']))).fetchone()
+                if not row: return self.send_json(404, {'ok': False, 'error': 'لم يتم العثور على عملية التحقق'})
+                if row[0] is None: return self.send_json(200, {'ok': True, 'status': 'pending'})
+                return self.send_json(200, {'ok': True, 'status': 'completed', 'result': row[1]})
+            except ValueError as e: return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر قراءة حالة تأكيد التحقق')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر قراءة حالة التحقق'})
         if self.path != '/api/verify': return self.send_json(404, {'ok': False, 'error': 'Not found'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
