@@ -226,6 +226,12 @@ def verify_bridge_request(raw, headers):
 # YouTube OAuth — مسار /oauth2callback لفحص اشتراك المستخدم في قناة معيّنة.
 # لا يُطبع ولا يُسجَّل ولا يُحفظ أي توكن وصول أو كود تفويض، ولا يُرسل أي سر
 # إلى المتصفح. النتيجة تُسلَّم للبوت المركزي عبر جسر HMAC القائم نفسه.
+#
+# مهم للمراجعة: النتيجة إعلامية فقط.
+#   * لا تُستخدم لحرمان المستخدم من أي شيء: لا نقاط، ولا تمويل، ولا فتح أو
+#     إغلاق أي ميزة، ولا إيقاف أي خدمة. هي معلومة تُعرض وتُسجَّل وخلاص.
+#   * لا يوجد في هذه الخدمة أي مسار يمنع أو يسمح بناءً على هذه النتيجة.
+#   * النتيجة السلبية تبقى مجهولة (None) ولا تُحوَّل أبداً إلى نفي مؤكد.
 # ============================================================================
 
 GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip()
@@ -486,6 +492,8 @@ def claim_next_youtube_check():
     record['channels'] = json.loads(record.pop('channels_json') or '[]')
     record['subscribed'] = None if record['subscribed'] is None else bool(record['subscribed'])
     record['state_signed'] = bool(record['state_signed'])
+    # علم صريح للبوت المركزي: النتيجة معلومة فقط ولا يجوز أن تمنع المستخدم من أي شيء.
+    record['informational_only'] = True
     return record
 
 
@@ -527,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
         """GET /oauth2callback: يكمل تدفق OAuth ليوتيوب ويعرض صفحة نتيجة بسيطة.
 
         لا يُسجَّل كود التفويض ولا توكن الوصول، ولا يُعاد أي منهما إلى المتصفح.
+        النتيجة إعلامية فقط: لا تُستخدم هنا ولا في البوت المركزي لمنع أي شيء
+        (لا نقاط، ولا تمويل، ولا فتح ميزة)، ولا تُصدر نفي اشتراك مؤكداً.
         """
         params = dict(parse_qsl(query, keep_blank_values=True))
         if params.get('error'):
@@ -578,10 +588,14 @@ class Handler(BaseHTTPRequestHandler):
                  'حاول مرة أخرى بعد قليل، وإن تكرر الخطأ راجع إعدادات الصلاحية على الخدمة.'],
                 tone='bad', code_note='رمز الخطأ: ' + exc.code))
         # لا نحتفظ بالتوكن ولا نمرره إلى أي مكان بعد هذه النقطة.
+        # subscribed = True فقط لما القناة تكون موجودة فعلاً في البيانات اللي قرأناها.
+        # غير كده تبقى None (مجهولة) ولا تتحول أبداً إلى False، لأن الاشتراكات
+        # المخفية وحدود الصفحات تمنع أي نفي مؤكد — والنتيجة إعلامية أصلاً.
         subscribed = None
         if target_channel:
             wanted = str(target_channel).lower()
-            subscribed = any(str(item['channel_id']).lower() == wanted for item in channels)
+            if any(str(item['channel_id']).lower() == wanted for item in channels):
+                subscribed = True
         event_id = ''
         try:
             event_id = queue_youtube_check(state['telegram_user_id'], target_channel, subscribed,
@@ -590,19 +604,22 @@ class Handler(BaseHTTPRequestHandler):
             logger.exception('تعذر تجهيز نتيجة اشتراك يوتيوب للبوت المركزي')
         logger.info('نتيجة /oauth2callback: subscribed=%s channels=%d queued=%s signed=%s',
                     subscribed, len(channels), bool(event_id), state['sig_valid'])
+        info_note = 'هذه معلومة فقط: لا نقاط ولا تمويل ولا صلاحية في البوت مرتبطة بهذه النتيجة.'
         if subscribed is True:
             title, tone = 'أنت مشترك في القناة', 'ok'
             paragraphs = ['تم تسجيل الدخول بحساب جوجل الخاص بك وقرأنا قائمة اشتراكاتك.',
-                          'القناة المطلوبة موجودة ضمن اشتراكاتك. ارجع إلى البوت لإكمال الخطوة.']
-        elif subscribed is False:
-            title, tone = 'لم نجد اشتراكك في القناة', 'bad'
-            paragraphs = ['تم تسجيل الدخول، لكن القناة المطلوبة ليست ضمن اشتراكاتك الظاهرة.',
-                          'اشترك في القناة أولاً، ثم افتح زر التحقق من البوت مرة أخرى.',
-                          'لو أنت مشترك فعلاً واشتراكاتك مخفية (Private)، فجوجل لا تسمح لأي تطبيق برؤيتها، وستظهر دائماً كغير مشترك.']
+                          'القناة المطلوبة موجودة ضمن اشتراكاتك الظاهرة.',
+                          info_note]
+        elif target_channel:
+            title, tone = 'تعذر العثور على الاشتراك ضمن البيانات المتاحة', 'warn'
+            paragraphs = ['تم تسجيل الدخول بنجاح، لكن القناة المطلوبة لم تظهر في قائمة الاشتراكات التي قرأناها.',
+                          'هذا ليس رفضاً ولا نفياً لاشتراكك: قد تكون الاشتراكات مخفية (Private)، أو الاشتراك لم يُسجَّل بعد، أو أن القناة بعد أول 1000 اشتراك.',
+                          info_note]
         else:
             title, tone = 'تم تسجيل الدخول بنجاح', 'info'
             paragraphs = ['قرأنا %d قناة من قائمة اشتراكاتك.' % len(channels),
-                          'ارجع إلى البوت لإكمال الخطوة.']
+                          'لم تُحدَّد قناة مطلوب فحصها، فحُفظت النتيجة للمراجعة فقط.',
+                          info_note]
         return self.send_html(200, oauth_page(title, paragraphs, tone=tone,
                                               code_note=('رقم العملية: ' + event_id) if event_id else ''))
     def do_GET(self):
