@@ -435,37 +435,50 @@ def init_youtube_queue():
     """طابور منفصل لنتائج فحص اشتراك يوتيوب حتى لا يختلط بطابور بصمة الجهاز."""
     with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        # نخزّن نتيجة الفحص وعدد الاشتراكات فقط — بلا قائمة اشتراكات وبلا نص طويل،
+        # حتى لا تتعرض أي بيانات للتقطيع أو التشويه.
         conn.execute("""CREATE TABLE IF NOT EXISTS pending_youtube_checks (
             event_id TEXT PRIMARY KEY,
             telegram_user_id TEXT NOT NULL DEFAULT '',
             target_channel_id TEXT NOT NULL DEFAULT '',
             subscribed INTEGER,
             channel_count INTEGER NOT NULL DEFAULT 0,
-            channels_json TEXT NOT NULL DEFAULT '[]',
+            matched_channel_id TEXT,
             state_signed INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             claimed_at INTEGER,
             central_processed_at INTEGER,
             central_result TEXT
         )""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_youtube_checks)").fetchall()}
+        if "matched_channel_id" not in columns:
+            conn.execute("ALTER TABLE pending_youtube_checks ADD COLUMN matched_channel_id TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_youtube_created ON pending_youtube_checks(created_at)")
 
 
-def queue_youtube_check(telegram_user_id, target_channel_id, subscribed, channels, state_signed):
-    """يضع نتيجة الفحص للمركزي. يعيد event_id، أو None إن كان الجسر غير مفعّل."""
+def queue_youtube_check(telegram_user_id, target_channel_id, subscribed, matched_channel_id, channel_count, state_signed):
+    """يضع نتيجة الفحص للمركزي. يعيد event_id، أو None إن كان الجسر غير مفعّل.
+
+    تُحفظ نتيجة الفحص وعدد الاشتراكات المقروءة ومعرّف القناة عند المطابقة فقط.
+    قائمة الاشتراكات لا تُحفظ ولا تُرسل، حتى لا يُخزَّن نص طويل قد يُقطع.
+    """
     if len(CENTRAL_BRIDGE_SECRET) < 32:
         logger.warning('لم تُحفظ نتيجة يوتيوب: CENTRAL_DEVICE_BRIDGE_SECRET غير مضبوط')
         return None
     event_id = uuid.uuid4().hex
-    channels_json = json.dumps(channels, ensure_ascii=False, separators=(',', ':'))[:60000]
+    try:
+        count = max(0, int(channel_count))
+    except (TypeError, ValueError):
+        count = 0
     init_youtube_queue()
     with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
         conn.execute(
             "INSERT INTO pending_youtube_checks(event_id,telegram_user_id,target_channel_id,subscribed,"
-            "channel_count,channels_json,state_signed,created_at,claimed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+            "channel_count,matched_channel_id,state_signed,created_at,claimed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
             (event_id, str(telegram_user_id or ''), str(target_channel_id or ''),
              None if subscribed is None else (1 if subscribed else 0),
-             len(channels), channels_json, 1 if state_signed else 0, int(time.time())),
+             count, (str(matched_channel_id)[:64] if matched_channel_id else None),
+             1 if state_signed else 0, int(time.time())),
         )
     return event_id
 
@@ -480,7 +493,7 @@ def claim_next_youtube_check():
         conn.execute("DELETE FROM pending_youtube_checks WHERE created_at < ?", (now - 86400,))
         row = conn.execute(
             "SELECT event_id,telegram_user_id,target_channel_id,subscribed,channel_count,"
-            "channels_json,state_signed,created_at FROM pending_youtube_checks "
+            "matched_channel_id,state_signed,created_at FROM pending_youtube_checks "
             "WHERE central_processed_at IS NULL AND (claimed_at IS NULL OR claimed_at < ?) "
             "ORDER BY created_at ASC LIMIT 1",
             (now - 120,),
@@ -489,7 +502,6 @@ def claim_next_youtube_check():
             return None
         conn.execute("UPDATE pending_youtube_checks SET claimed_at=? WHERE event_id=?", (now, row["event_id"]))
         record = dict(row)
-    record['channels'] = json.loads(record.pop('channels_json') or '[]')
     record['subscribed'] = None if record['subscribed'] is None else bool(record['subscribed'])
     record['state_signed'] = bool(record['state_signed'])
     # علم صريح للبوت المركزي: النتيجة معلومة فقط ولا يجوز أن تمنع المستخدم من أي شيء.
@@ -592,14 +604,19 @@ class Handler(BaseHTTPRequestHandler):
         # غير كده تبقى None (مجهولة) ولا تتحول أبداً إلى False، لأن الاشتراكات
         # المخفية وحدود الصفحات تمنع أي نفي مؤكد — والنتيجة إعلامية أصلاً.
         subscribed = None
+        matched_channel_id = None
         if target_channel:
             wanted = str(target_channel).lower()
-            if any(str(item['channel_id']).lower() == wanted for item in channels):
-                subscribed = True
+            for item in channels:
+                if str(item['channel_id']).lower() == wanted:
+                    subscribed = True
+                    matched_channel_id = str(item['channel_id'])
+                    break
         event_id = ''
         try:
+            # لا نمرر قائمة الاشتراكات نفسها: السجل يحمل النتيجة والعدد فقط.
             event_id = queue_youtube_check(state['telegram_user_id'], target_channel, subscribed,
-                                           channels, state['sig_valid']) or ''
+                                           matched_channel_id, len(channels), state['sig_valid']) or ''
         except Exception:
             logger.exception('تعذر تجهيز نتيجة اشتراك يوتيوب للبوت المركزي')
         logger.info('نتيجة /oauth2callback: subscribed=%s channels=%d queued=%s signed=%s',
