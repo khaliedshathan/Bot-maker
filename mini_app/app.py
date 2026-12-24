@@ -3,7 +3,7 @@
 """مرحلة 3: Telegram Mini App + تحقق initData + ربط مركزي موقّع."""
 import os, json, time, hmac, hashlib, uuid, urllib.request, urllib.error, sqlite3
 import logging, sys, traceback
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 logging.basicConfig(
@@ -222,14 +222,395 @@ def verify_bridge_request(raw, headers):
         raise PermissionError('توقيع الطلب غير صحيح')
 
 
+# ============================================================================
+# YouTube OAuth — مسار /oauth2callback لفحص اشتراك المستخدم في قناة معيّنة.
+# لا يُطبع ولا يُسجَّل ولا يُحفظ أي توكن وصول أو كود تفويض، ولا يُرسل أي سر
+# إلى المتصفح. النتيجة تُسلَّم للبوت المركزي عبر جسر HMAC القائم نفسه.
+# ============================================================================
+
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip()
+GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET', '').strip()
+GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI', '').strip() or 'https://bot-almoslem.onrender.com/oauth2callback'
+# قناة احتياطية إن لم يُرسلها البوت داخل state؛ اتركها فارغة لتُقرأ من state فقط.
+YOUTUBE_TARGET_CHANNEL_ID = os.environ.get('YOUTUBE_TARGET_CHANNEL_ID', '').strip()
+GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
+YOUTUBE_SUBSCRIPTIONS_ENDPOINT = 'https://www.googleapis.com/youtube/v3/subscriptions'
+OAUTH_HTTP_TIMEOUT = 20
+YOUTUBE_PAGE_LIMIT = 20  # 20 صفحة × 50 = 1000 اشتراك كحد أقصى
+
+OAUTH_PAGE_STYLE = (
+    '*{box-sizing:border-box}'
+    'body{margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,Arial,sans-serif;'
+    'min-height:100vh;display:grid;place-items:center;padding:20px}'
+    'main{width:min(100%,460px);background:#1e293b;border:1px solid #334155;border-radius:20px;padding:24px}'
+    'h2{margin:0 0 14px;font-size:21px;line-height:1.6}'
+    'p{color:#cbd5e1;line-height:1.9;margin:0 0 10px}'
+    '.small{font-size:12px;color:#94a3b8;word-break:break-all}'
+)
+OAUTH_PAGE_COLORS = {'ok': '#4ade80', 'bad': '#f87171', 'warn': '#fbbf24', 'info': '#60a5fa'}
+
+
+class OAuthFlowError(Exception):
+    """خطأ في تدفق OAuth مع رمز مختصر آمن للعرض والتسجيل (بلا أي سر)."""
+
+    def __init__(self, code, detail=''):
+        super().__init__(code)
+        self.code = str(code)[:60]
+        self.detail = str(detail)[:120]
+
+
+def html_escape(value):
+    text = str(value)
+    for raw, safe in (('&', '&amp;'), ('<', '&lt;'), ('>', '&gt;'), ('"', '&quot;'), ("'", '&#39;')):
+        text = text.replace(raw, safe)
+    return text
+
+
+def oauth_page(title, paragraphs, tone='info', code_note=''):
+    """صفحة HTML بسيطة تعرض نتيجة التحقق، بلا أي توكن أو سر."""
+    color = OAUTH_PAGE_COLORS.get(tone, OAUTH_PAGE_COLORS['info'])
+    body = ''.join('<p>%s</p>' % html_escape(item) for item in paragraphs if str(item).strip())
+    note = '<p class="small">%s</p>' % html_escape(code_note) if code_note else ''
+    return (
+        '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+        '<title>%s</title><style>%s</style></head>'
+        '<body><main><h2 style="color:%s">%s</h2>%s%s</main></body></html>'
+    ) % (html_escape(title), OAUTH_PAGE_STYLE, color, html_escape(title), body, note)
+
+
+def youtube_oauth_configured():
+    return bool(GOOGLE_CLIENT_ID) and bool(GOOGLE_CLIENT_SECRET)
+
+
+def is_valid_channel_id(value):
+    text = str(value or '')
+    return bool(text) and len(text) <= 64 and all(ch.isalnum() or ch in '-_' for ch in text)
+
+
+def parse_oauth_state(raw_state):
+    """يستخرج معرّف حساب Telegram والقناة المطلوب فحصها من قيمة state.
+
+    الصيغة المتوقعة من البوت المركزي: uid=<telegram_user_id>&ch=<channel_id>
+    والتوقيع اختياري: يُضاف في النهاية كـ &sig=<hmac> حيث HMAC-SHA256 بسر
+    الجسر CENTRAL_DEVICE_BRIDGE_SECRET على النص الذي يسبق &sig= حرفياً.
+    """
+    info = {'telegram_user_id': '', 'channel_id': '', 'sig_present': False, 'sig_valid': False}
+    raw = str(raw_state or '')
+    if not raw or len(raw) > 512:
+        return info
+    payload, separator, signature = raw.rpartition('&sig=')
+    if separator:
+        info['sig_present'] = True
+        if len(CENTRAL_BRIDGE_SECRET) >= 32:
+            expected = hmac.new(CENTRAL_BRIDGE_SECRET.encode('utf-8'), payload.encode('utf-8'), hashlib.sha256).hexdigest()
+            info['sig_valid'] = hmac.compare_digest(expected, signature.strip())
+        params = dict(parse_qsl(payload, keep_blank_values=True))
+    else:
+        params = dict(parse_qsl(raw, keep_blank_values=True))
+    user_id = str(params.get('uid') or params.get('telegram_user_id') or params.get('user_id') or '').strip()
+    if user_id.isdigit() and 0 < len(user_id) <= 20:
+        info['telegram_user_id'] = str(int(user_id))
+    channel_id = str(params.get('ch') or params.get('channel_id') or params.get('channel') or '').strip()
+    if is_valid_channel_id(channel_id):
+        info['channel_id'] = channel_id
+    return info
+
+
+def build_state_value(params):
+    """يجمع قيمة state من الطلب، ويتسامح مع بوت يبني رابط التفويض دون ترميز،
+    فيصل uid/ch/sig كمعاملات مستقلة في سلسلة الاستعلام بدل أن يكونوا داخل state.
+    """
+    raw_state = str(params.get('state') or '').strip()
+    present = {key for key, _ in parse_qsl(raw_state, keep_blank_values=True)} if raw_state else set()
+    extras = []
+    for key in ('uid', 'telegram_user_id', 'user_id', 'ch', 'channel_id', 'channel', 'sig'):
+        if key in params and key not in present:
+            extras.append('%s=%s' % (key, str(params[key])[:200]))
+    parts = ([raw_state] if raw_state else []) + extras
+    return '&'.join(parts)
+
+
+def _google_error_code(body):
+    """يستخرج رمز خطأ جوجل القصير من جسم الرد، دون تسجيل الجسم نفسه."""
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return ''
+    if not isinstance(parsed, dict):
+        return ''
+    code = str(parsed.get('error') or '')
+    return ''.join(ch for ch in code if ch.isalnum() or ch in '_-')[:60]
+
+
+def exchange_google_code(code):
+    """يستبدل كود التفويض بتوكن وصول ويعيده. التوكن لا يُسجَّل ولا يُحفظ."""
+    if not youtube_oauth_configured():
+        raise OAuthFlowError('oauth_not_configured')
+    fields = {
+        'code': code,
+        'client_id': GOOGLE_CLIENT_ID,
+        'client_secret': GOOGLE_CLIENT_SECRET,
+        'redirect_uri': GOOGLE_REDIRECT_URI,
+        'grant_type': 'authorization_code',
+    }
+    request = urllib.request.Request(
+        GOOGLE_TOKEN_ENDPOINT,
+        data=urlencode(fields).encode('utf-8'),
+        method='POST',
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json'},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=OAUTH_HTTP_TIMEOUT) as response:
+            body = response.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as exc:
+        body = ''
+        try:
+            body = exc.read().decode('utf-8', 'replace')
+        except Exception:
+            body = ''
+        raise OAuthFlowError('token_rejected', _google_error_code(body) or ('HTTP %s' % exc.code))
+    except Exception as exc:
+        logger.warning('تعذر الوصول إلى نقطة توكن جوجل: %s', type(exc).__name__)
+        raise OAuthFlowError('token_unreachable')
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        raise OAuthFlowError('token_unreadable')
+    if not isinstance(parsed, dict):
+        raise OAuthFlowError('token_unreadable')
+    token = str(parsed.get('access_token') or '').strip()
+    if not token:
+        raise OAuthFlowError('token_missing')
+    return token
+
+
+def fetch_youtube_subscriptions(access_token):
+    """يقرأ اشتراكات صاحب التوكن بالصفحات ويعيد قائمة [{channel_id, title}]."""
+    channels = []
+    page_token = ''
+    for _ in range(YOUTUBE_PAGE_LIMIT):
+        params = {'part': 'snippet', 'mine': 'true', 'maxResults': '50'}
+        if page_token:
+            params['pageToken'] = page_token
+        request = urllib.request.Request(
+            YOUTUBE_SUBSCRIPTIONS_ENDPOINT + '?' + urlencode(params),
+            headers={'Authorization': 'Bearer ' + access_token, 'Accept': 'application/json'},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=OAUTH_HTTP_TIMEOUT) as response:
+                body = response.read().decode('utf-8', 'replace')
+        except urllib.error.HTTPError as exc:
+            raise OAuthFlowError('youtube_http_error', 'HTTP %s' % exc.code)
+        except Exception as exc:
+            logger.warning('تعذر قراءة اشتراكات يوتيوب: %s', type(exc).__name__)
+            raise OAuthFlowError('youtube_unreachable')
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            raise OAuthFlowError('youtube_unreadable')
+        if not isinstance(parsed, dict):
+            raise OAuthFlowError('youtube_unreadable')
+        for item in parsed.get('items') or []:
+            if not isinstance(item, dict):
+                continue
+            snippet = item.get('snippet') or {}
+            resource = snippet.get('resourceId') or {}
+            channel_id = str(resource.get('channelId') or '').strip()
+            if channel_id:
+                channels.append({'channel_id': channel_id[:64], 'title': str(snippet.get('title') or '')[:200]})
+        page_token = str(parsed.get('nextPageToken') or '').strip()
+        if not page_token:
+            break
+    return channels
+
+
+def init_youtube_queue():
+    """طابور منفصل لنتائج فحص اشتراك يوتيوب حتى لا يختلط بطابور بصمة الجهاز."""
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pending_youtube_checks (
+            event_id TEXT PRIMARY KEY,
+            telegram_user_id TEXT NOT NULL DEFAULT '',
+            target_channel_id TEXT NOT NULL DEFAULT '',
+            subscribed INTEGER,
+            channel_count INTEGER NOT NULL DEFAULT 0,
+            channels_json TEXT NOT NULL DEFAULT '[]',
+            state_signed INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            claimed_at INTEGER,
+            central_processed_at INTEGER,
+            central_result TEXT
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_youtube_created ON pending_youtube_checks(created_at)")
+
+
+def queue_youtube_check(telegram_user_id, target_channel_id, subscribed, channels, state_signed):
+    """يضع نتيجة الفحص للمركزي. يعيد event_id، أو None إن كان الجسر غير مفعّل."""
+    if len(CENTRAL_BRIDGE_SECRET) < 32:
+        logger.warning('لم تُحفظ نتيجة يوتيوب: CENTRAL_DEVICE_BRIDGE_SECRET غير مضبوط')
+        return None
+    event_id = uuid.uuid4().hex
+    channels_json = json.dumps(channels, ensure_ascii=False, separators=(',', ':'))[:60000]
+    init_youtube_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute(
+            "INSERT INTO pending_youtube_checks(event_id,telegram_user_id,target_channel_id,subscribed,"
+            "channel_count,channels_json,state_signed,created_at,claimed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+            (event_id, str(telegram_user_id or ''), str(target_channel_id or ''),
+             None if subscribed is None else (1 if subscribed else 0),
+             len(channels), channels_json, 1 if state_signed else 0, int(time.time())),
+        )
+    return event_id
+
+
+def claim_next_youtube_check():
+    """يسلّم أقدم نتيجة يوتيوب معلقة للمركزي مع مهلة استرداد إن تعطل بعد الاستلام."""
+    now = int(time.time())
+    init_youtube_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM pending_youtube_checks WHERE created_at < ?", (now - 86400,))
+        row = conn.execute(
+            "SELECT event_id,telegram_user_id,target_channel_id,subscribed,channel_count,"
+            "channels_json,state_signed,created_at FROM pending_youtube_checks "
+            "WHERE central_processed_at IS NULL AND (claimed_at IS NULL OR claimed_at < ?) "
+            "ORDER BY created_at ASC LIMIT 1",
+            (now - 120,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE pending_youtube_checks SET claimed_at=? WHERE event_id=?", (now, row["event_id"]))
+        record = dict(row)
+    record['channels'] = json.loads(record.pop('channels_json') or '[]')
+    record['subscribed'] = None if record['subscribed'] is None else bool(record['subscribed'])
+    record['state_signed'] = bool(record['state_signed'])
+    return record
+
+
+def acknowledge_youtube_check(event_id, telegram_user_id, result):
+    """يثبت أن المركزي استلم النتيجة، فلا تُسلَّم له مرة أخرى."""
+    eid = str(event_id or '').strip()
+    outcome = str(result or '').strip()
+    if not eid or len(eid) > 128:
+        raise ValueError('معرف نتيجة يوتيوب غير صالح')
+    if outcome not in ('accepted', 'rejected', 'ignored', 'subscribed', 'not_subscribed'):
+        raise ValueError('نتيجة تأكيد يوتيوب غير صالحة')
+    init_youtube_queue()
+    with sqlite3.connect(QUEUE_DB, timeout=20) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE pending_youtube_checks SET central_processed_at=?, central_result=? WHERE event_id=?",
+            (int(time.time()), outcome, eid),
+        )
+        if cur.rowcount != 1:
+            raise ValueError('نتيجة يوتيوب غير موجودة')
+    return {'ok': True, 'processed': True, 'result': outcome}
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'no-referrer'); self.end_headers(); self.wfile.write(body)
+    def send_html(self, status, html_text):
+        body = html_text.encode('utf-8')
+        self.send_response(status); self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'")
+        self.end_headers(); self.wfile.write(body)
+
+    def handle_oauth2callback(self, query):
+        """GET /oauth2callback: يكمل تدفق OAuth ليوتيوب ويعرض صفحة نتيجة بسيطة.
+
+        لا يُسجَّل كود التفويض ولا توكن الوصول، ولا يُعاد أي منهما إلى المتصفح.
+        """
+        params = dict(parse_qsl(query, keep_blank_values=True))
+        if params.get('error'):
+            reason = ''.join(ch for ch in str(params.get('error')) if ch.isalnum() or ch in '_-')[:40]
+            return self.send_html(400, oauth_page(
+                'لم يكتمل تسجيل الدخول',
+                ['رفضت جوجل منح الصلاحية أو أُلغيت العملية قبل إتمامها.',
+                 'لم نقرأ أي بيانات من حسابك. يمكنك المحاولة مرة أخرى من داخل البوت.'],
+                tone='bad', code_note=('رمز السبب: ' + reason) if reason else ''))
+        if not youtube_oauth_configured():
+            logger.warning('طلب /oauth2callback بينما إعدادات جوجل ناقصة على الخدمة')
+            return self.send_html(503, oauth_page(
+                'الخدمة غير مهيأة بعد',
+                ['مسار تسجيل الدخول بيوتيوب غير مفعّل لأن GOOGLE_CLIENT_ID أو GOOGLE_CLIENT_SECRET غير مضبوطين على الخدمة.',
+                 'هذه مشكلة إعداد على الخادم وليست مشكلة في حسابك.'],
+                tone='warn'))
+        code = str(params.get('code') or '').strip()
+        if not code or len(code) > 4096:
+            return self.send_html(400, oauth_page(
+                'رابط غير مكتمل',
+                ['هذا الرابط يُستخدم فقط للعودة من جوجل بعد الموافقة على الصلاحية.',
+                 'افتح زر تسجيل الدخول من داخل البوت مرة أخرى.'],
+                tone='warn'))
+        state = parse_oauth_state(build_state_value(params))
+        if state['sig_present'] and not state['sig_valid']:
+            logger.warning('رفض /oauth2callback: توقيع الحالة غير صحيح')
+            return self.send_html(400, oauth_page(
+                'رابط غير صالح',
+                ['انتهت صلاحية هذا الرابط أو أنه غير صادر عن البوت.',
+                 'افتح زر تسجيل الدخول من داخل البوت من جديد.'],
+                tone='bad'))
+        target_channel = state['channel_id'] or YOUTUBE_TARGET_CHANNEL_ID
+        try:
+            access_token = exchange_google_code(code)
+        except OAuthFlowError as exc:
+            logger.warning('فشل تبادل كود جوجل: %s %s', exc.code, exc.detail)
+            return self.send_html(502, oauth_page(
+                'تعذر إكمال تسجيل الدخول',
+                ['جوجل لم تقبل تبادل كود التفويض. غالباً انتهت صلاحية الرابط (صالح لدقائق قليلة فقط) أو أُستخدم من قبل.',
+                 'افتح زر تسجيل الدخول من البوت مرة أخرى وحاول فوراً.'],
+                tone='bad', code_note='رمز الخطأ: ' + exc.code))
+        try:
+            channels = fetch_youtube_subscriptions(access_token)
+        except OAuthFlowError as exc:
+            logger.warning('فشل قراءة اشتراكات يوتيوب: %s %s', exc.code, exc.detail)
+            return self.send_html(502, oauth_page(
+                'تعذر قراءة اشتراكات القناة',
+                ['تم تسجيل الدخول بنجاح، لكن قراءة قائمة الاشتراكات من يوتيوب لم تكتمل.',
+                 'حاول مرة أخرى بعد قليل، وإن تكرر الخطأ راجع إعدادات الصلاحية على الخدمة.'],
+                tone='bad', code_note='رمز الخطأ: ' + exc.code))
+        # لا نحتفظ بالتوكن ولا نمرره إلى أي مكان بعد هذه النقطة.
+        subscribed = None
+        if target_channel:
+            wanted = str(target_channel).lower()
+            subscribed = any(str(item['channel_id']).lower() == wanted for item in channels)
+        event_id = ''
+        try:
+            event_id = queue_youtube_check(state['telegram_user_id'], target_channel, subscribed,
+                                           channels, state['sig_valid']) or ''
+        except Exception:
+            logger.exception('تعذر تجهيز نتيجة اشتراك يوتيوب للبوت المركزي')
+        logger.info('نتيجة /oauth2callback: subscribed=%s channels=%d queued=%s signed=%s',
+                    subscribed, len(channels), bool(event_id), state['sig_valid'])
+        if subscribed is True:
+            title, tone = 'أنت مشترك في القناة', 'ok'
+            paragraphs = ['تم تسجيل الدخول بحساب جوجل الخاص بك وقرأنا قائمة اشتراكاتك.',
+                          'القناة المطلوبة موجودة ضمن اشتراكاتك. ارجع إلى البوت لإكمال الخطوة.']
+        elif subscribed is False:
+            title, tone = 'لم نجد اشتراكك في القناة', 'bad'
+            paragraphs = ['تم تسجيل الدخول، لكن القناة المطلوبة ليست ضمن اشتراكاتك الظاهرة.',
+                          'اشترك في القناة أولاً، ثم افتح زر التحقق من البوت مرة أخرى.',
+                          'لو أنت مشترك فعلاً واشتراكاتك مخفية (Private)، فجوجل لا تسمح لأي تطبيق برؤيتها، وستظهر دائماً كغير مشترك.']
+        else:
+            title, tone = 'تم تسجيل الدخول بنجاح', 'info'
+            paragraphs = ['قرأنا %d قناة من قائمة اشتراكاتك.' % len(channels),
+                          'ارجع إلى البوت لإكمال الخطوة.']
+        return self.send_html(200, oauth_page(title, paragraphs, tone=tone,
+                                              code_note=('رقم العملية: ' + event_id) if event_id else ''))
     def do_GET(self):
-        logger.info('HTTP GET %s', self.path)
+        # لا نسجل سلسلة الاستعلام: مسار العودة من جوجل يحمل code لا يجب أن يظهر في السجلات.
+        split = urlsplit(self.path)
+        logger.info('HTTP GET %s', split.path)
+        if split.path == '/oauth2callback':
+            return self.handle_oauth2callback(split.query)
         if self.path == '/healthz':
             return self.send_json(200, {'ok': True, 'service': 'device-verification'})
         if self.path not in ('/', '/index.html'):
@@ -361,6 +742,44 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 logger.exception('تعذر قراءة حالة تأكيد التحقق')
                 return self.send_json(500, {'ok': False, 'error': 'تعذر قراءة حالة التحقق'})
+        if self.path == '/internal/youtube/claim-next':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > 4096:
+                    raise ValueError('حجم طلب استلام نتيجة يوتيوب غير صالح')
+                raw = self.rfile.read(size)
+                verify_bridge_request(raw, self.headers)
+                data = json.loads(raw.decode('utf-8'))
+                if not isinstance(data, dict) or data:
+                    raise ValueError('طلب استلام نتائج يوتيوب يجب أن يكون كائناً فارغاً')
+                record = claim_next_youtube_check()
+                return self.send_json(200, {'ok': True, 'record': record})
+            except PermissionError as e:
+                return self.send_json(401, {'ok': False, 'error': str(e)})
+            except ValueError as e:
+                return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر تسليم نتيجة اشتراك يوتيوب التالية إلى المركزي')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر تسليم نتيجة يوتيوب'})
+        if self.path == '/internal/youtube/ack':
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size <= 0 or size > 4096:
+                    raise ValueError('حجم طلب تأكيد نتيجة يوتيوب غير صالح')
+                raw = self.rfile.read(size)
+                verify_bridge_request(raw, self.headers)
+                data = json.loads(raw.decode('utf-8'))
+                if not isinstance(data, dict):
+                    raise ValueError('بيانات تأكيد يوتيوب غير صالحة')
+                return self.send_json(200, acknowledge_youtube_check(
+                    data.get('event_id'), data.get('telegram_user_id'), data.get('result')))
+            except PermissionError as e:
+                return self.send_json(401, {'ok': False, 'error': str(e)})
+            except ValueError as e:
+                return self.send_json(400, {'ok': False, 'error': str(e)})
+            except Exception:
+                logger.exception('تعذر حفظ تأكيد المركزي لنتيجة اشتراك يوتيوب')
+                return self.send_json(500, {'ok': False, 'error': 'تعذر حفظ تأكيد يوتيوب'})
         if self.path != '/api/verify': return self.send_json(404, {'ok': False, 'error': 'Not found'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
@@ -380,6 +799,11 @@ class Handler(BaseHTTPRequestHandler):
             logger.exception('استثناء غير متوقع أثناء معالجة طلب التحقق')
             self.send_json(500, {'ok': False, 'error': 'حدث خطأ داخلي أثناء التحقق؛ راجع سجلات الخادم'})
     def log_message(self, format, *args):
+        # نزيل سلسلة الاستعلام من سطر الطلب قبل تسجيله: مسار العودة من جوجل يحمل code.
+        if args and isinstance(args[0], str) and '?' in args[0]:
+            head, _, rest = args[0].partition('?')
+            tail = rest.rsplit(' ', 1)[-1] if ' ' in rest else ''
+            args = ((head + (' ' + tail if tail else '')),) + tuple(args[1:])
         logger.info('HTTP ' + format, *args)
 
 def main():
@@ -390,6 +814,9 @@ def main():
     logger.info('فحص الإعدادات: قائمة انتظار نتائج التحقق=%s', QUEUE_DB)
     logger.info('فحص الإعدادات: CENTRAL_DEVICE_BRIDGE_SECRET=%s', 'موجود' if CENTRAL_BRIDGE_SECRET else 'غير مضبوط (يلزم عند التحقق المركزي)')
     logger.info('فحص الإعدادات: مصادقة تقارير التشخيص عبر سر الجسر=%s', 'جاهزة' if len(TEST_REPORT_SECRET) >= 32 else 'غير جاهزة')
+    logger.info('فحص الإعدادات: GOOGLE_CLIENT_ID=%s', 'موجود' if GOOGLE_CLIENT_ID else 'مفقود')
+    logger.info('فحص الإعدادات: GOOGLE_CLIENT_SECRET=%s', 'موجود' if GOOGLE_CLIENT_SECRET else 'مفقود')
+    logger.info('فحص الإعدادات: مسار عودة جوجل=%s', GOOGLE_REDIRECT_URI)
 
     if not BOT_TOKEN:
         raise RuntimeError('TELEGRAM_BOT_TOKEN غير مضبوط في متغيرات البيئة')
