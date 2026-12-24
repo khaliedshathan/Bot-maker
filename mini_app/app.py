@@ -603,12 +603,14 @@ class Handler(BaseHTTPRequestHandler):
         # subscribed = True فقط لما القناة تكون موجودة فعلاً في البيانات اللي قرأناها.
         # غير كده تبقى None (مجهولة) ولا تتحول أبداً إلى False، لأن الاشتراكات
         # المخفية وحدود الصفحات تمنع أي نفي مؤكد — والنتيجة إعلامية أصلاً.
+        # المقارنة حرفية تماماً وبلا أي توحيد لحالة الحروف: حالة الحرف جزء من معرّف
+        # قناة يوتيوب، فالتوحيد كان ممكن يجعل قناتين مختلفتين تتطابقان.
         subscribed = None
         matched_channel_id = None
         if target_channel:
-            wanted = str(target_channel).lower()
+            wanted = str(target_channel)
             for item in channels:
-                if str(item['channel_id']).lower() == wanted:
+                if str(item['channel_id']) == wanted:
                     subscribed = True
                     matched_channel_id = str(item['channel_id'])
                     break
